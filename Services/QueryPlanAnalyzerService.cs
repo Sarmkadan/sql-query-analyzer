@@ -7,6 +7,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using Microsoft.Extensions.Logging;
@@ -18,7 +19,7 @@ namespace SqlQueryAnalyzer.Services;
 /// <summary>
 /// Analyzes SQL Server execution plans for performance issues
 /// </summary>
-public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
+public partial class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
 {
     private readonly ILogger<QueryPlanAnalyzerService> _logger;
 
@@ -43,7 +44,7 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
 
         try
         {
-            _logger.LogInformation("Parsing execution plan XML");
+            LogParsingPlanXml(_logger);
 
             var doc = XDocument.Parse(planXml);
             var plan = new QueryPlan
@@ -60,16 +61,19 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
             }
 
             plan.Initialize();
+
+            var totalCost = plan.AllNodes.Sum(n => n.EstimatedCost);
+            LogPlanLoaded(_logger, plan.AllNodes.Count, totalCost);
             return plan;
         }
         catch (System.Xml.XmlException ex)
         {
-            _logger.LogError(ex, "Invalid execution plan XML");
+            LogInvalidPlanXml(_logger, ex);
             throw new Exceptions.QueryPlanException("Invalid execution plan XML format.", ex);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error parsing execution plan");
+            LogPlanParseFailed(_logger, ex);
             throw new Exceptions.QueryPlanException("An unexpected error occurred while parsing the execution plan.", ex);
         }
     }
@@ -84,7 +88,7 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
             throw new ArgumentNullException(nameof(plan), "Query plan cannot be null.");
         }
 
-        _logger.LogInformation("Analyzing plan for missing indexes");
+        LogAnalyzingMissingIndexes(_logger);
 
         var missingIndexes = new List<string>();
 
@@ -122,7 +126,8 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
             throw new ArgumentNullException(nameof(plan), "Query plan cannot be null.");
         }
 
-        _logger.LogInformation("Analyzing execution plan for performance issues");
+        var startedAt = Stopwatch.GetTimestamp();
+        LogAnalyzingPlan(_logger);
 
         var issues = new List<PerformanceIssue>();
 
@@ -132,6 +137,7 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
         {
             if (scan.EstimatedRows > 1000)
             {
+                LogExpensiveOperatorDetected(_logger, scan.NodeType, scan.ObjectName, scan.EstimatedRows, scan.EstimatedCost);
                 issues.Add(new PerformanceIssue
                 {
                     IssueType = IssueType.TableScan,
@@ -150,6 +156,7 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
         {
             if (join.EstimatedCost > 5.0)
             {
+                LogExpensiveOperatorDetected(_logger, join.JoinType, string.Empty, join.EstimatedRows, join.EstimatedCost);
                 issues.Add(new PerformanceIssue
                 {
                     IssueType = IssueType.IneffectiveJoin,
@@ -162,8 +169,33 @@ public class QueryPlanAnalyzerService : IQueryPlanAnalyzerService
             }
         }
 
+        LogAnalysisCompleted(_logger, Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, issues.Count);
         return issues;
     }
+
+    [LoggerMessage(EventId = 3001, Level = LogLevel.Information, Message = "Parsing execution plan XML")]
+    private static partial void LogParsingPlanXml(ILogger logger);
+
+    [LoggerMessage(EventId = 3002, Level = LogLevel.Information, Message = "Execution plan loaded: {NodeCount} nodes, {TotalEstimatedCost} total estimated cost")]
+    private static partial void LogPlanLoaded(ILogger logger, int nodeCount, double totalEstimatedCost);
+
+    [LoggerMessage(EventId = 3003, Level = LogLevel.Error, Message = "Invalid execution plan XML")]
+    private static partial void LogInvalidPlanXml(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3004, Level = LogLevel.Error, Message = "Error parsing execution plan")]
+    private static partial void LogPlanParseFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 3005, Level = LogLevel.Information, Message = "Analyzing plan for missing indexes")]
+    private static partial void LogAnalyzingMissingIndexes(ILogger logger);
+
+    [LoggerMessage(EventId = 3006, Level = LogLevel.Information, Message = "Analyzing execution plan for performance issues")]
+    private static partial void LogAnalyzingPlan(ILogger logger);
+
+    [LoggerMessage(EventId = 3007, Level = LogLevel.Warning, Message = "Expensive operator detected: {OperatorType} on '{ObjectName}' with {EstimatedRows} estimated rows and {EstimatedCost} estimated cost")]
+    private static partial void LogExpensiveOperatorDetected(ILogger logger, string operatorType, string objectName, double estimatedRows, double estimatedCost);
+
+    [LoggerMessage(EventId = 3008, Level = LogLevel.Information, Message = "Plan analysis completed in {ElapsedMilliseconds} ms with {IssueCount} issues")]
+    private static partial void LogAnalysisCompleted(ILogger logger, double elapsedMilliseconds, int issueCount);
 
     private PlanNode ParsePlanNode(XElement element, int depth)
     {
