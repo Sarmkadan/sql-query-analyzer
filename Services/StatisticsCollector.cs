@@ -15,7 +15,7 @@ namespace SqlQueryAnalyzer.Services;
 /// Collects and aggregates query execution statistics over time.
 /// Tracks execution counts, durations, row counts, and identifies slow queries.
 /// </summary>
-public sealed class StatisticsCollector
+public sealed partial class StatisticsCollector
 {
     private readonly ILogger<StatisticsCollector> _logger;
     private readonly ConcurrentDictionary<string, QueryExecutionStats> _stats = new();
@@ -39,7 +39,10 @@ public sealed class StatisticsCollector
     public void Record(string queryHash, TimeSpan duration, long rowsAffected)
     {
         if (string.IsNullOrEmpty(queryHash))
+        {
+            LogRecordSkipped(_logger);
             return;
+        }
 
         _stats.AddOrUpdate(queryHash,
             _ => new QueryExecutionStats
@@ -67,7 +70,7 @@ public sealed class StatisticsCollector
                 return existing;
             });
 
-        _logger.LogDebug("Recorded execution for {QueryHash}: {Duration}ms", queryHash, duration.TotalMilliseconds);
+        LogExecutionRecorded(_logger, queryHash, duration.TotalMilliseconds, rowsAffected);
     }
 
     /// <summary>
@@ -111,9 +114,21 @@ public sealed class StatisticsCollector
     /// </summary>
     public void Reset()
     {
+        var clearedCount = _stats.Count;
         _stats.Clear();
-        _logger.LogInformation("Statistics collector reset");
+        LogReset(_logger, clearedCount);
     }
+
+    // Event IDs 4001-4003. The query hash is logged verbatim: callers must pass a template hash,
+    // never raw SQL text or connection strings. No other values are logged.
+    [LoggerMessage(EventId = 4001, Level = LogLevel.Debug, Message = "Recorded execution for {QueryHash}: {DurationMs} ms, {RowsAffected} rows")]
+    private static partial void LogExecutionRecorded(ILogger logger, string queryHash, double durationMs, long rowsAffected);
+
+    [LoggerMessage(EventId = 4002, Level = LogLevel.Warning, Message = "Ignored execution record: query hash is empty")]
+    private static partial void LogRecordSkipped(ILogger logger);
+
+    [LoggerMessage(EventId = 4003, Level = LogLevel.Information, Message = "Statistics collector reset: {ClearedQueryCount} query templates cleared")]
+    private static partial void LogReset(ILogger logger, int clearedQueryCount);
 }
 
 /// <summary>
