@@ -17,18 +17,31 @@ namespace SqlQueryAnalyzer.Integration;
 /// </summary>
 public class WebhookNotificationService : IAnalysisEventSubscriber
 {
+    /// <summary>
+    /// Per-request timeout applied to each webhook POST, in addition to any caller cancellation.
+    /// </summary>
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(10);
+
     private readonly ILogger<WebhookNotificationService> _logger;
-    private readonly List<WebhookConfiguration> _webhooks = new();
+    private readonly object _webhooksLock = new();
+    // Copy-on-write: Register/Unregister replace the list under _webhooksLock and never mutate a
+    // published instance, so readers can enumerate a captured reference without holding the lock.
+    private List<WebhookConfiguration> _webhooks = new();
     private readonly HttpClient _httpClient;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WebhookNotificationService"/> class.
     /// </summary>
-    public WebhookNotificationService(ILogger<WebhookNotificationService> logger)
+    /// <param name="logger">The logger used for webhook diagnostics.</param>
+    /// <param name="httpClient">
+    /// Optional client used for webhook POSTs. When null, a default client with an infinite
+    /// client-level timeout is created; each request is bounded by a 10-second per-request timeout.
+    /// </param>
+    public WebhookNotificationService(ILogger<WebhookNotificationService> logger, HttpClient? httpClient = null)
     {
         ArgumentNullException.ThrowIfNull(logger);
         _logger = logger;
-        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        _httpClient = httpClient ?? new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
     }
 
     /// <summary>
@@ -47,7 +60,11 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
             return;
         }
 
-        _webhooks.Add(config);
+        lock (_webhooksLock)
+        {
+            var updated = new List<WebhookConfiguration>(_webhooks) { config };
+            _webhooks = updated;
+        }
         _logger.LogInformation($"Registered webhook: {config.Name} ({config.Type})");
     }
 
@@ -57,7 +74,16 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
     public void UnregisterWebhook(string webhookName)
     {
         ArgumentException.ThrowIfNullOrEmpty(webhookName);
-        var removed = _webhooks.RemoveAll(w => w.Name == webhookName);
+        int removed;
+        lock (_webhooksLock)
+        {
+            var updated = new List<WebhookConfiguration>(_webhooks);
+            removed = updated.RemoveAll(w => w.Name == webhookName);
+            if (removed > 0)
+            {
+                _webhooks = updated;
+            }
+        }
         if (removed > 0)
         {
             _logger.LogInformation($"Unregistered webhook: {webhookName}");
@@ -68,18 +94,41 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
     /// Handles analysis events and sends relevant webhooks.
     /// Filters events based on webhook configuration.
     /// </summary>
-    public async Task OnEventAsync(AnalysisEvent @event)
+    public Task OnEventAsync(AnalysisEvent @event) => OnEventAsync(@event, CancellationToken.None);
+
+    /// <summary>
+    /// Handles analysis events and sends relevant webhooks, honoring the supplied cancellation token.
+    /// Webhooks registered after this call starts are not notified for this event.
+    /// </summary>
+    /// <param name="event">The analysis event to dispatch.</param>
+    /// <param name="cancellationToken">Cancels pending sends and retry delays.</param>
+    /// <returns>A task that completes when every matching webhook has been attempted.</returns>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
+    public async Task OnEventAsync(AnalysisEvent @event, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(@event);
-        foreach (var webhook in _webhooks)
+
+        List<WebhookConfiguration> snapshot;
+        lock (_webhooksLock)
         {
+            snapshot = _webhooks;
+        }
+
+        foreach (var webhook in snapshot)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (!ShouldNotifyWebhook(@event, webhook))
                 continue;
 
             try
             {
                 var payload = CreatePayload(@event, webhook);
-                await SendWebhookAsync(webhook, payload);
+                await SendWebhookAsync(webhook, payload, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -231,19 +280,24 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
 
     /// <summary>
     /// Sends webhook payload to endpoint with retry logic.
+    /// Retries only transient failures (5xx, 408, 429, and network errors); any other non-success
+    /// status is treated as permanent and stops further attempts.
     /// </summary>
-    private async Task SendWebhookAsync(WebhookConfiguration config, string payload, int retries = 3)
+    private async Task SendWebhookAsync(WebhookConfiguration config, string payload, CancellationToken cancellationToken, int retries = 3)
     {
         for (int attempt = 0; attempt < retries; attempt++)
         {
             try
             {
-                var content = new StringContent(
+                using var content = new StringContent(
                     payload,
                     System.Text.Encoding.UTF8,
                     "application/json");
 
-                var response = await _httpClient.PostAsync(config.Url, content);
+                using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                requestCts.CancelAfter(RequestTimeout);
+
+                using var response = await _httpClient.PostAsync(config.Url, content, requestCts.Token);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -251,19 +305,28 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
                     return;
                 }
 
-                if ((int)response.StatusCode >= 500 && attempt < retries - 1)
+                if (!IsRetryableStatus(response.StatusCode))
                 {
-                    // Transient server error - retry
-                    await Task.Delay(1000 * (attempt + 1));
-                    continue;
+                    _logger.LogWarning($"Webhook request rejected: {config.Name} returned {response.StatusCode}; not retrying");
+                    return;
                 }
 
                 _logger.LogWarning($"Webhook request failed: {config.Name} returned {response.StatusCode}");
+
+                if (attempt < retries - 1)
+                {
+                    // Transient failure - back off and retry
+                    await Task.Delay(1000 * (attempt + 1), cancellationToken);
+                }
             }
             catch (HttpRequestException ex) when (attempt < retries - 1)
             {
                 _logger.LogWarning($"Webhook request failed: {ex.Message}. Retrying...");
-                await Task.Delay(1000 * (attempt + 1));
+                await Task.Delay(1000 * (attempt + 1), cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -276,9 +339,24 @@ public class WebhookNotificationService : IAnalysisEventSubscriber
     }
 
     /// <summary>
+    /// Determines whether an HTTP status code represents a transient failure worth retrying.
+    /// </summary>
+    private static bool IsRetryableStatus(System.Net.HttpStatusCode statusCode)
+    {
+        var code = (int)statusCode;
+        return code >= 500 || code == 408 || code == 429;
+    }
+
+    /// <summary>
     /// Gets count of registered webhooks.
     /// </summary>
-    public int GetWebhookCount() => _webhooks.Count;
+    public int GetWebhookCount()
+    {
+        lock (_webhooksLock)
+        {
+            return _webhooks.Count;
+        }
+    }
 }
 
 /// <summary>
