@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using SqlQueryAnalyzer.Models;
 using SqlQueryAnalyzer.Services;
@@ -17,8 +18,16 @@ namespace SqlQueryAnalyzer.BackgroundWorkers;
 /// </summary>
 public class AnalysisQueueProcessor
 {
-    private readonly Queue<AnalysisTask> _taskQueue = new();
-    private readonly Dictionary<string, AnalysisTask> _activeTasks = new();
+    /// <summary>
+    /// Maximum number of finished (completed, failed, or cancelled) tasks kept for <see cref="GetTaskStatus"/> lookups.
+    /// The oldest finished tasks are evicted first.
+    /// </summary>
+    private const int MaxRetainedFinishedTasks = 1000;
+
+    private readonly ConcurrentQueue<AnalysisTask> _taskQueue = new();
+    private readonly ConcurrentDictionary<string, AnalysisTask> _tasksById = new();
+    private readonly ConcurrentQueue<string> _finishedTaskIds = new();
+    private int _totalProcessed;
     private readonly IQueryAnalyzerService _analyzerService;
     private readonly ILogger<AnalysisQueueProcessor> _logger;
     private readonly int _maxConcurrentTasks;
@@ -56,6 +65,8 @@ public class AnalysisQueueProcessor
             OnComplete = onComplete
         };
 
+        // Register before enqueueing so a status lookup never misses a task that is already queued.
+        _tasksById[task.TaskId] = task;
         _taskQueue.Enqueue(task);
         _logger.LogInformation($"Enqueued analysis task: {task.TaskId}");
 
@@ -120,27 +131,32 @@ public class AnalysisQueueProcessor
     public AnalysisTask? GetTaskStatus(string taskId)
     {
         ArgumentNullException.ThrowIfNull(taskId);
-        if (_activeTasks.TryGetValue(taskId, out var task))
-            return task;
-
-        // Check if in queue
-        var queuedTask = _taskQueue.FirstOrDefault(t => t.TaskId == taskId);
-        return queuedTask;
+        _tasksById.TryGetValue(taskId, out var task);
+        return task;
     }
 
     /// <summary>
     /// Gets queue statistics for monitoring.
     /// </summary>
+    /// <remarks>
+    /// <c>TotalProcessed</c> counts every task that has reached a terminal state since the processor was created.
+    /// <c>AverageProcessingTimeMs</c> is computed only over finished tasks that are still retained for
+    /// <see cref="GetTaskStatus"/>; it is 0 when none are available.
+    /// </remarks>
     public QueueStatistics GetStatistics()
     {
+        var finished = _tasksById.Values
+            .Where(t => IsFinished(t.Status) && t.StartedAt.HasValue && t.CompletedAt.HasValue)
+            .ToList();
+
         return new QueueStatistics
         {
             QueuedCount = _taskQueue.Count,
-            ActiveCount = _activeTasks.Count,
+            ActiveCount = _tasksById.Values.Count(t => t.Status == AnalysisTaskStatus.InProgress),
             MaxConcurrency = _maxConcurrentTasks,
-            TotalProcessed = _activeTasks.Count,
-            AverageProcessingTimeMs = _activeTasks.Count > 0
-                ? _activeTasks.Values.Average(t => (DateTime.UtcNow - t.StartedAt!.Value).TotalMilliseconds)
+            TotalProcessed = Volatile.Read(ref _totalProcessed),
+            AverageProcessingTimeMs = finished.Count > 0
+                ? finished.Average(t => t.GetElapsedTime().TotalMilliseconds)
                 : 0
         };
     }
@@ -164,7 +180,6 @@ public class AnalysisQueueProcessor
                        _taskQueue.TryDequeue(out var task) &&
                        !cancellationToken.IsCancellationRequested)
                 {
-                    _activeTasks[task.TaskId] = task;
                     var processingTask = ProcessTaskAsync(task, cancellationToken);
                     activeTasks.Add(processingTask);
                 }
@@ -233,13 +248,27 @@ public class AnalysisQueueProcessor
         }
         finally
         {
-            // Clean up active task reference
-            if (task.CompletedAt.HasValue)
-            {
-                _activeTasks.Remove(task.TaskId);
-            }
+            // Every terminal state (completed, failed, cancelled) retires the task from the active set.
+            task.CompletedAt ??= DateTime.UtcNow;
+            RetainFinishedTask(task);
+            Interlocked.Increment(ref _totalProcessed);
         }
     }
+
+    /// <summary>
+    /// Keeps a finished task available for <see cref="GetTaskStatus"/>, evicting the oldest finished tasks beyond the retention limit.
+    /// </summary>
+    private void RetainFinishedTask(AnalysisTask task)
+    {
+        _finishedTaskIds.Enqueue(task.TaskId);
+        while (_finishedTaskIds.Count > MaxRetainedFinishedTasks && _finishedTaskIds.TryDequeue(out var evictedId))
+        {
+            _tasksById.TryRemove(evictedId, out _);
+        }
+    }
+
+    private static bool IsFinished(AnalysisTaskStatus status) =>
+        status is AnalysisTaskStatus.Completed or AnalysisTaskStatus.Failed or AnalysisTaskStatus.Cancelled;
 }
 
 /// <summary>
