@@ -60,7 +60,7 @@ public class AnalysisQueueProcessorTests
     public async Task ProcessQueue_FailedTask_IsRemovedFromActiveAndStillQueryable()
     {
         var analyzer = new Mock<IQueryAnalyzerService>();
-        analyzer.Setup(a => a.AnalyzeQueryAsync(It.IsAny<string>()))
+        analyzer.Setup(a => a.AnalyzeQueryAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("boom"));
         var processor = CreateProcessor(analyzer.Object);
 
@@ -88,13 +88,73 @@ public class AnalysisQueueProcessorTests
     }
 
     /// <summary>
+    /// Verifies that StopAsync cancels an in-flight analysis instead of waiting for the full timeout,
+    /// and that the cancelled task ends in the Cancelled state.
+    /// </summary>
+    [Fact]
+    public async Task StopAsync_WhileAnalysisBlocked_CancelsTaskAndReturnsQuickly()
+    {
+        var analysisStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var analyzer = new Mock<IQueryAnalyzerService>();
+        analyzer.Setup(a => a.AnalyzeQueryAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns<string, CancellationToken>(async (_, ct) =>
+            {
+                analysisStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+                return new QueryAnalysisResult();
+            });
+        var processor = CreateProcessor(analyzer.Object);
+
+        var taskId = processor.EnqueueAnalysis("SELECT 1");
+        processor.Start();
+        await analysisStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        await processor.StopAsync(TimeSpan.FromSeconds(30));
+        stopwatch.Stop();
+
+        stopwatch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(10));
+        var task = processor.GetTaskStatus(taskId);
+        task.Should().NotBeNull();
+        task!.Status.Should().Be(AnalysisTaskStatus.Cancelled);
+        task.ErrorMessage.Should().BeNull();
+    }
+
+    /// <summary>
+    /// Verifies that an exception thrown by the completion callback leaves a successful analysis Completed.
+    /// </summary>
+    [Fact]
+    public async Task ProcessQueue_CompletionCallbackThrows_TaskRemainsCompleted()
+    {
+        var analyzer = CreateSuccessfulAnalyzer();
+        var processor = CreateProcessor(analyzer.Object);
+
+        var taskId = processor.EnqueueAnalysis("SELECT 1", _ => throw new InvalidOperationException("callback boom"));
+        processor.Start();
+        try
+        {
+            await WaitUntilAsync(() => processor.GetStatistics().TotalProcessed == 1);
+
+            var task = processor.GetTaskStatus(taskId);
+            task.Should().NotBeNull();
+            task!.Status.Should().Be(AnalysisTaskStatus.Completed);
+            task.ErrorMessage.Should().BeNull();
+            task.Result.Should().NotBeNull();
+        }
+        finally
+        {
+            await processor.StopAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    /// <summary>
     /// Verifies that statistics count every finished task and average only over finished tasks.
     /// </summary>
     [Fact]
     public async Task GetStatistics_MixedOutcomes_ReportsCountsAndAverageFromFinishedTasks()
     {
         var analyzer = CreateSuccessfulAnalyzer();
-        analyzer.Setup(a => a.AnalyzeQueryAsync(FailingQuery))
+        analyzer.Setup(a => a.AnalyzeQueryAsync(FailingQuery, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("boom"));
         var processor = CreateProcessor(analyzer.Object);
 
@@ -160,7 +220,7 @@ public class AnalysisQueueProcessorTests
     private static Mock<IQueryAnalyzerService> CreateSuccessfulAnalyzer()
     {
         var analyzer = new Mock<IQueryAnalyzerService>();
-        analyzer.Setup(a => a.AnalyzeQueryAsync(It.IsAny<string>()))
+        analyzer.Setup(a => a.AnalyzeQueryAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new QueryAnalysisResult());
         return analyzer;
     }

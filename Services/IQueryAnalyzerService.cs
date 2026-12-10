@@ -26,15 +26,17 @@ public interface IQueryAnalyzerService : IDisposable
     /// Analyzes a raw SQL query string for performance issues.
     /// </summary>
     /// <param name="queryText">The SQL query string.</param>
+    /// <param name="cancellationToken">Observed between analysis stages; cancellation throws <see cref="OperationCanceledException"/>.</param>
     /// <returns>A <see cref="QueryAnalysisResult"/> containing the analysis findings.</returns>
-    Task<QueryAnalysisResult> AnalyzeQueryAsync(string queryText);
+    Task<QueryAnalysisResult> AnalyzeQueryAsync(string queryText, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Analyzes a <see cref="DatabaseQuery"/> object for performance issues.
     /// </summary>
     /// <param name="query">The <see cref="DatabaseQuery"/> to analyze.</param>
+    /// <param name="cancellationToken">Observed between analysis stages; cancellation throws <see cref="OperationCanceledException"/>.</param>
     /// <returns>A <see cref="QueryAnalysisResult"/> containing the analysis findings.</returns>
-    Task<QueryAnalysisResult> AnalyzeQueryAsync(DatabaseQuery query);
+    Task<QueryAnalysisResult> AnalyzeQueryAsync(DatabaseQuery query, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Calculates the performance score of a given analysis result.
@@ -196,18 +198,18 @@ public class QueryAnalyzerService : IQueryAnalyzerService, IDisposable
     /// <summary>
     /// Analyze query asynchronously.
     /// </summary>
-    public async Task<QueryAnalysisResult> AnalyzeQueryAsync(string queryText)
+    public async Task<QueryAnalysisResult> AnalyzeQueryAsync(string queryText, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(queryText);
         var query = new DatabaseQuery { QueryText = queryText };
         query.Parse();
-        return await AnalyzeQueryAsync(query);
+        return await AnalyzeQueryAsync(query, cancellationToken);
     }
 
     /// <summary>
     /// Analyze query asynchronously.
     /// </summary>
-    public async Task<QueryAnalysisResult> AnalyzeQueryAsync(DatabaseQuery query)
+    public async Task<QueryAnalysisResult> AnalyzeQueryAsync(DatabaseQuery query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
         _logger.LogInformation($"Analyzing query: {query.QueryId}");
@@ -228,6 +230,7 @@ public class QueryAnalyzerService : IQueryAnalyzerService, IDisposable
         {
             var (issues, diagnostics) = await _issueDetector.DetectIssuesWithDiagnosticsAsync(query);
             result.Issues = issues;
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (diagnostics.Count > 0)
             {
@@ -240,18 +243,21 @@ public class QueryAnalyzerService : IQueryAnalyzerService, IDisposable
             {
                 foreach (var table in query.ReferencedTables)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var suggestions = await _indexAnalyzer.AnalyzeIndexesAsync(table);
                     result.IndexSuggestions.AddRange(suggestions);
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             result.PerformanceScore = await CalculatePerformanceScoreAsync(result);
             result.EstimatedExecutionTime = EstimateExecutionTime(result);
 
+            cancellationToken.ThrowIfCancellationRequested();
             await _repository.SaveAnalysisAsync(result);
             _logger.LogInformation($"Analysis completed. Score: {result.PerformanceScore:F1}/100");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Error analyzing query");
             throw;

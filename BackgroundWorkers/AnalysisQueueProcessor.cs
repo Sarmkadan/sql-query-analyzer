@@ -121,6 +121,12 @@ public class AnalysisQueueProcessor
         {
             _logger.LogWarning("Processor stop timeout - some tasks may not have completed");
         }
+        finally
+        {
+            // The token was cancelled above, so disposing the source here cannot leave a live registration without a cancel signal.
+            _cancellationTokenSource?.Dispose();
+            _cancellationTokenSource = null;
+        }
 
         _logger.LogInformation("Analysis queue processor stopped");
     }
@@ -226,14 +232,21 @@ public class AnalysisQueueProcessor
         {
             _logger.LogInformation($"Processing task: {task.TaskId}");
 
-            task.Result = await _analyzerService.AnalyzeQueryAsync(task.Query);
+            task.Result = await _analyzerService.AnalyzeQueryAsync(task.Query, cancellationToken);
             task.Status = AnalysisTaskStatus.Completed;
             task.CompletedAt = DateTime.UtcNow;
 
             _logger.LogInformation($"Task completed: {task.TaskId} (Score: {task.Result.PerformanceScore:F1}/100)");
 
-            // Call completion callback if provided
-            task.OnComplete?.Invoke(task.Result);
+            // A throwing callback must not turn a successful analysis into a Failed task.
+            try
+            {
+                task.OnComplete?.Invoke(task.Result);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"Completion callback failed for task: {task.TaskId}");
+            }
         }
         catch (OperationCanceledException)
         {
