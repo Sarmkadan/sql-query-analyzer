@@ -6,7 +6,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Net;
 using System.Text;
 using SqlQueryAnalyzer.Models;
 
@@ -197,12 +199,12 @@ public static class ReportGenerator
 
         sb.AppendLine("<div class=\"container\">");
         sb.AppendLine("<h1>SQL Query Analysis Report</h1>");
-        sb.AppendLine($"<p>Query ID: {analysis.QueryId} | Analyzed: {analysis.AnalyzedAt:yyyy-MM-dd HH:mm:ss}</p>");
+        sb.AppendLine($"<p>Query ID: {Encode(analysis.QueryId)} | Analyzed: {Encode(analysis.AnalyzedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture))}</p>");
 
         sb.AppendLine("<h2>Performance Metrics</h2>");
-        sb.AppendLine($"<p class=\"score\">Score: {analysis.PerformanceScore:F1}/100</p>");
-        sb.AppendLine($"<p>Complexity: {analysis.Complexity}</p>");
-        sb.AppendLine($"<p>Estimated Execution Time: {analysis.EstimatedExecutionTime.TotalMilliseconds:F0}ms</p>");
+        sb.AppendLine($"<p class=\"score\">Score: {analysis.PerformanceScore.ToString("F1", CultureInfo.InvariantCulture)}/100</p>");
+        sb.AppendLine($"<p>Complexity: {Encode(analysis.Complexity.ToString())}</p>");
+        sb.AppendLine($"<p>Estimated Execution Time: {analysis.EstimatedExecutionTime.TotalMilliseconds.ToString("F0", CultureInfo.InvariantCulture)}ms</p>");
 
         if (analysis.Issues.Count > 0)
         {
@@ -213,10 +215,10 @@ public static class ReportGenerator
             {
                 var severityClass = issue.Severity == Constants.IssueSeverity.Critical ? "critical" : "warning";
                 sb.AppendLine($"<tr>");
-                sb.AppendLine($"<td>{issue.IssueType}</td>");
-                sb.AppendLine($"<td class=\"{severityClass}\">{issue.Severity}</td>");
-                sb.AppendLine($"<td>{issue.Description}</td>");
-                sb.AppendLine($"<td>{issue.EstimatedPerformanceImpact:F1}%</td>");
+                sb.AppendLine($"<td>{Encode(issue.IssueType.ToString())}</td>");
+                sb.AppendLine($"<td class=\"{severityClass}\">{Encode(issue.Severity.ToString())}</td>");
+                sb.AppendLine($"<td>{Encode(issue.Description)}</td>");
+                sb.AppendLine($"<td>{issue.EstimatedPerformanceImpact.ToString("F1", CultureInfo.InvariantCulture)}%</td>");
                 sb.AppendLine($"</tr>");
             }
             sb.AppendLine("</table>");
@@ -230,10 +232,10 @@ public static class ReportGenerator
             foreach (var suggestion in analysis.IndexSuggestions)
             {
                 sb.AppendLine($"<tr>");
-                sb.AppendLine($"<td>{suggestion.IndexName}</td>");
-                sb.AppendLine($"<td>{suggestion.TableName}</td>");
-                sb.AppendLine($"<td>{string.Join(", ", suggestion.IndexColumns)}</td>");
-                sb.AppendLine($"<td>{suggestion.EstimatedPerformanceGain:F1}%</td>");
+                sb.AppendLine($"<td>{Encode(suggestion.IndexName)}</td>");
+                sb.AppendLine($"<td>{Encode(suggestion.TableName)}</td>");
+                sb.AppendLine($"<td>{Encode(string.Join(", ", suggestion.IndexColumns))}</td>");
+                sb.AppendLine($"<td>{suggestion.EstimatedPerformanceGain.ToString("F1", CultureInfo.InvariantCulture)}%</td>");
                 sb.AppendLine($"</tr>");
             }
             sb.AppendLine("</table>");
@@ -245,6 +247,8 @@ public static class ReportGenerator
 
         return sb.ToString();
     }
+
+    private static string Encode(string? value) => WebUtility.HtmlEncode(value ?? string.Empty);
 
     // Generate executive summary
     /// <summary>
