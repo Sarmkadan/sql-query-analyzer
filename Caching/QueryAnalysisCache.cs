@@ -26,6 +26,8 @@ public sealed class QueryAnalysisCache
     private readonly TimeSpan _entryTtl;
     private readonly ConcurrentDictionary<string, CacheEntryMetadata> _metadata = new();
     private readonly object _cacheLock = new();
+    private long _hits;
+    private long _misses;
 
     // Singleton instance for static access
     private static QueryAnalysisCache? _instance;
@@ -93,24 +95,27 @@ public sealed class QueryAnalysisCache
             if (_cache.TryGetValue(key, out CacheEntry? entry) && entry is not null)
             {
                 // Update access metadata
-                _metadata.AddOrUpdate(key,
-                    _ => new CacheEntryMetadata { LastAccessedAt = DateTime.UtcNow, AccessCount = 1 },
-                    (_, existing) =>
+                if (_metadata.TryGetValue(key, out var metadata))
+                {
+                    lock (metadata)
                     {
-                        existing.LastAccessedAt = DateTime.UtcNow;
-                        existing.AccessCount++;
-                        return existing;
-                    });
+                        metadata.LastAccessedAt = DateTime.UtcNow;
+                        metadata.AccessCount++;
+                    }
+                }
 
                 result = entry.Result;
                 _logger.LogDebug("Cache hit for query. Key: {Key}", key);
+                Interlocked.Increment(ref _hits);
                 return true;
             }
 
             _logger.LogDebug("Cache miss for query. Key: {Key}", key);
+            Interlocked.Increment(ref _misses);
         }
         catch (Exception ex)
         {
+            Interlocked.Increment(ref _misses);
             _logger.LogWarning(ex, "Error retrieving from cache");
         }
 
@@ -135,6 +140,15 @@ public sealed class QueryAnalysisCache
                 Result = result
             };
 
+            // Register metadata before the entry is visible so an eviction callback
+            // for this entry always finds (and can remove) its own metadata.
+            _metadata[key] = new CacheEntryMetadata
+            {
+                Entry = entry,
+                LastAccessedAt = DateTime.UtcNow,
+                AccessCount = 0
+            };
+
             // Set with size = 1 (each entry counts as 1 unit toward limit)
             var cacheOptions = new MemoryCacheEntryOptions
             {
@@ -147,16 +161,6 @@ public sealed class QueryAnalysisCache
             cacheOptions.RegisterPostEvictionCallback(EvictionCallback);
 
             _cache.Set(key, entry, cacheOptions);
-
-            // Initialize or update metadata
-            _metadata.AddOrUpdate(key,
-                _ => new CacheEntryMetadata { LastAccessedAt = DateTime.UtcNow, AccessCount = 1 },
-                (_, existing) =>
-                {
-                    existing.LastAccessedAt = DateTime.UtcNow;
-                    existing.AccessCount++;
-                    return existing;
-                });
 
             _logger.LogDebug("Cached analysis result. Key: {Key}, Size: {Current}/{Max}",
                 key, GetCacheCount(), _maxEntries);
@@ -200,6 +204,8 @@ public sealed class QueryAnalysisCache
             var count = GetCacheCount();
             _cache.Clear();
             _metadata.Clear();
+            Interlocked.Exchange(ref _hits, 0);
+            Interlocked.Exchange(ref _misses, 0);
             _logger.LogInformation("Cache cleared. {Count} entries removed.", count);
         }
     }
@@ -233,17 +239,20 @@ public sealed class QueryAnalysisCache
     public CacheStatistics GetStatistics()
     {
         var metadataValues = _metadata.Values.ToList();
-        var hits = metadataValues.Sum(e => e.AccessCount);
+        var accessCount = metadataValues.Sum(e => e.AccessCount);
         var totalEntries = GetCacheCount();
+        var hits = Interlocked.Read(ref _hits);
+        var misses = Interlocked.Read(ref _misses);
+        var lookups = hits + misses;
 
         return new CacheStatistics
         {
             TotalEntries = totalEntries,
             MaxEntries = _maxEntries,
             Hits = hits,
-            Misses = Math.Max(0, hits - totalEntries),
-            HitRate = hits > 0 ? (hits * 100.0) / (hits + Math.Max(0, totalEntries - hits)) : 0,
-            AverageAccessCount = metadataValues.Count > 0 ? (double)hits / metadataValues.Count : 0,
+            Misses = misses,
+            HitRate = lookups > 0 ? (hits * 100.0) / lookups : 0,
+            AverageAccessCount = metadataValues.Count > 0 ? (double)accessCount / metadataValues.Count : 0,
             OldestEntryAge = metadataValues.Count > 0
                 ? (DateTime.UtcNow - metadataValues.Min(e => e.CreatedAt)).TotalSeconds
                 : 0
@@ -266,9 +275,17 @@ public sealed class QueryAnalysisCache
     /// </summary>
     private void EvictLruEntry(string key, object? value, EvictionReason reason, object? state)
     {
+        // Eviction callbacks run asynchronously, so only remove metadata that still belongs to
+        // the evicted entry; a Set that replaced it has already installed fresh metadata.
+        if (value is CacheEntry evicted
+            && _metadata.TryGetValue(key, out var metadata)
+            && ReferenceEquals(metadata.Entry, evicted))
+        {
+            _metadata.TryRemove(new KeyValuePair<string, CacheEntryMetadata>(key, metadata));
+        }
+
         if (reason == EvictionReason.Capacity)
         {
-            _metadata.TryRemove(key, out _);
             _logger.LogDebug("Evicted LRU cache entry: {Key}", key);
         }
     }
@@ -308,6 +325,7 @@ internal class CacheEntryMetadata
     public DateTime CreatedAt { get; } = DateTime.UtcNow;
     public DateTime LastAccessedAt { get; set; }
     public int AccessCount { get; set; }
+    public CacheEntry? Entry { get; init; }
 }
 
 /// <summary>
