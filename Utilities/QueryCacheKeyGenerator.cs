@@ -23,7 +23,18 @@ public class QueryCacheKeyGenerator
 
     // Tracks when each key was generated so callers can check key age (see IsCacheKeyExpired
     // in QueryCacheKeyGeneratorExtensions). Keyed by the full cache key string.
+    // Bounded: entries older than TrackedKeyTtl are dropped, and when the store reaches
+    // MaxTrackedKeys the oldest entries are evicted. Writes are serialized by s_trackingLock.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> s_keyCreatedAt = new();
+    private static readonly object s_trackingLock = new();
+
+    internal const int MaxTrackedKeys = 10_000;
+    internal static readonly TimeSpan TrackedKeyTtl = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Gets the number of keys currently held in the creation-time store.
+    /// </summary>
+    internal static int TrackedKeyCount => s_keyCreatedAt.Count;
 
     /// <summary>
     /// Generates a cache key for a query.
@@ -94,23 +105,78 @@ public class QueryCacheKeyGenerator
     }
 
     /// <summary>
-    /// Records the creation time of a generated key and returns it unchanged.
+    /// Records the creation time of a generated key the first time it is seen and returns the key unchanged.
+    /// Later generations of the same key keep the original timestamp.
     /// </summary>
     private static string TrackCreation(string key)
     {
-        s_keyCreatedAt[key] = DateTimeOffset.UtcNow;
+        if (s_keyCreatedAt.ContainsKey(key))
+            return key;
+
+        lock (s_trackingLock)
+        {
+            if (s_keyCreatedAt.ContainsKey(key))
+                return key;
+
+            var now = DateTimeOffset.UtcNow;
+            if (s_keyCreatedAt.Count >= MaxTrackedKeys)
+                PruneTrackedKeys(now);
+
+            s_keyCreatedAt.TryAdd(key, now);
+        }
+
         return key;
     }
 
     /// <summary>
+    /// Removes entries older than <see cref="TrackedKeyTtl"/>. If the store is still over its
+    /// eviction target, removes the oldest entries until it is at or below the target.
+    /// Must be called while holding <c>s_trackingLock</c>.
+    /// </summary>
+    private static void PruneTrackedKeys(DateTimeOffset now)
+    {
+        foreach (var entry in s_keyCreatedAt)
+        {
+            if (now - entry.Value > TrackedKeyTtl)
+                s_keyCreatedAt.TryRemove(entry.Key, out _);
+        }
+
+        // Evict down to 90% of capacity so the O(n log n) sort runs once per batch of inserts,
+        // not on every insert once the store is full.
+        var target = MaxTrackedKeys - MaxTrackedKeys / 10;
+        if (s_keyCreatedAt.Count <= target)
+            return;
+
+        var oldest = s_keyCreatedAt
+            .OrderBy(e => e.Value)
+            .Take(s_keyCreatedAt.Count - target)
+            .Select(e => e.Key)
+            .ToList();
+
+        foreach (var key in oldest)
+            s_keyCreatedAt.TryRemove(key, out _);
+    }
+
+    /// <summary>
     /// Gets the time a cache key was generated, if this instance (or another instance in the
-    /// same process) has generated it. Returns null for keys generated in a previous process
-    /// or never seen by this generator.
+    /// same process) has generated it. Returns null for keys generated in a previous process,
+    /// never seen by this generator, or whose creation time is older than the tracking TTL
+    /// (such entries are removed as a side effect).
     /// </summary>
     public DateTimeOffset? GetKeyCreatedAt(string key)
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
-        return s_keyCreatedAt.TryGetValue(key, out var createdAt) ? createdAt : null;
+
+        if (!s_keyCreatedAt.TryGetValue(key, out var createdAt))
+            return null;
+
+        if (DateTimeOffset.UtcNow - createdAt > TrackedKeyTtl)
+        {
+            s_keyCreatedAt.TryRemove(key, out _);
+            return null;
+        }
+
+        return createdAt;
     }
 
     /// <summary>
