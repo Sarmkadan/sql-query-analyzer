@@ -68,4 +68,40 @@ SELECT * FROM Orders WHERE CustomerId = 1;
 		entries[0].Duration.TotalMilliseconds.Should().BeApproximately(1234.567, 0.001);
 		entries[0].Database.Should().Be("mydb");
 	}
+
+	/// <summary>
+	/// Tests that a SQL Server export row maps avg_rows to RowsExamined and leaves RowsSent at zero.
+	/// </summary>
+	[Fact]
+	public async Task ParseSqlServerLogAsync_WithValidRow_MapsRowsExaminedFromAvgRows()
+	{
+		const string log = "timestamp\tquery_text\tduration_ms\texecution_count\tavg_rows\n2024-01-15 10:30:00\tSELECT * FROM Orders\t2345.5\t12\t50000";
+
+		var entries = await _sut.ParseSqlServerLogAsync(log);
+
+		entries.Should().ContainSingle();
+		entries[0].RowsExamined.Should().Be(50000);
+		entries[0].RowsSent.Should().Be(0);
+		entries[0].Metadata["avg_rows"].Should().Be("50000");
+		entries[0].Metadata["execution_count"].Should().Be("12");
+	}
+
+	/// <summary>
+	/// Tests that a SQL Server row with an unparseable timestamp keeps the entry, uses DateTime.MinValue, and logs a warning.
+	/// </summary>
+	[Fact]
+	public async Task ParseSqlServerLogAsync_WithMalformedTimestamp_UsesMinValueAndLogsWarning()
+	{
+		var logger = new Mock<ILogger<SlowQueryLogParser>>();
+		var sut = new SlowQueryLogParser(logger.Object);
+		const string log = "timestamp\tquery_text\tduration_ms\texecution_count\tavg_rows\nnot-a-date\tSELECT 1\t10.0\t1\t1";
+
+		var entries = await sut.ParseSqlServerLogAsync(log);
+
+		entries.Should().ContainSingle();
+		entries[0].Timestamp.Should().Be(DateTime.MinValue);
+		logger.Verify(
+			l => l.Log(LogLevel.Warning, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<Exception?>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
+			Times.Once);
+	}
 }

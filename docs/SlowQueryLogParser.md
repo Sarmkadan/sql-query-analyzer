@@ -29,7 +29,7 @@ Parses the contents of a MySQL slow-query log.
 - **Behavior**
   - `Duration` and `LockTime` are read from `Query_time` and `Lock_time` in seconds.
   - A `use <db>;` line sets `Database`. `#` comment lines and trailing `;` characters are removed from the SQL text.
-  - If the timestamp cannot be parsed, `Timestamp` falls back to `DateTime.UtcNow`.
+  - If the timestamp cannot be parsed, a warning is logged and `Timestamp` is `DateTime.MinValue`. The entry is kept.
 - **Exceptions**
   - Throws `ArgumentNullException` synchronously if `logContent` is `null`.
 
@@ -44,7 +44,7 @@ Parses PostgreSQL log lines written by `log_min_duration_statement`.
   - `Task<List<SlowQueryEntry>>`: The parsed entries. Lines that do not match the pattern are ignored.
 - **Behavior**
   - `Duration` is read from the `duration` value in milliseconds.
-  - `Timestamp` is parsed as UTC. If parsing fails, `DateTime.UtcNow` is used.
+  - `Timestamp` is parsed as UTC. If parsing fails, a warning is logged and `Timestamp` is `DateTime.MinValue`. The entry is kept.
   - `LogSource` is set to `"PostgreSQL"`.
 - **Exceptions**
   - Throws `ArgumentNullException` synchronously if `logContent` is `null`.
@@ -60,7 +60,8 @@ Parses a tab-separated SQL Server slow-query export. The first line is treated a
   - `Task<List<SlowQueryEntry>>`: The parsed entries. Rows with fewer than five columns are skipped with a warning.
 - **Behavior**
   - `Metadata` receives `execution_count` (column 4) and `avg_rows` (column 5).
-  - `RowsSent` and `RowsExamined` are both taken from column 5 (`avg_rows`). The export has no separate row counts.
+  - `RowsExamined` is taken from column 5 (`avg_rows`). The export has no rows-sent column, so `RowsSent` is always `0`.
+  - If the timestamp cannot be parsed, a warning is logged and `Timestamp` is `DateTime.MinValue`. The entry is kept.
   - `LogSource` is set to `"SqlServer"`.
 - **Exceptions**
   - Throws `ArgumentNullException` synchronously if `logContent` is `null`.

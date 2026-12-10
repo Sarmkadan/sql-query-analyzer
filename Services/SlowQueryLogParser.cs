@@ -85,7 +85,7 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
 
                 var entry = new SlowQueryEntry
                 {
-                    Timestamp = DateTime.TryParse(timeMatch.Groups["time"].Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var timestamp) ? timestamp : DateTime.UtcNow,
+                    Timestamp = ParseTimestamp(timeMatch.Groups["time"].Value, DateTimeStyles.AdjustToUniversal, "MySQL"),
                     UserHost = MySqlUserHostRegex().Match(block).Groups["userhost"].Value.Trim(),
                     Duration = TimeSpan.FromSeconds(ParseDouble(statsMatch.Groups["queryTime"].Value)),
                     LockTime = TimeSpan.FromSeconds(ParseDouble(statsMatch.Groups["lockTime"].Value)),
@@ -121,7 +121,7 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
             {
                 entries.Add(new SlowQueryEntry
                 {
-                    Timestamp = DateTime.TryParse(match.Groups["timestamp"].Value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp) ? timestamp : DateTime.UtcNow,
+                    Timestamp = ParseTimestamp(match.Groups["timestamp"].Value, DateTimeStyles.AssumeUniversal, "PostgreSQL"),
                     UserHost = match.Groups["user"].Value,
                     Database = match.Groups["database"].Value,
                     Duration = TimeSpan.FromMilliseconds(ParseDouble(match.Groups["duration"].Value)),
@@ -161,10 +161,11 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
             {
                 entries.Add(new SlowQueryEntry
                 {
-                    Timestamp = DateTime.TryParse(parts[0], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var timestamp) ? timestamp : DateTime.UtcNow,
+                    Timestamp = ParseTimestamp(parts[0], DateTimeStyles.AssumeUniversal, "SqlServer"),
                     QueryText = parts[1],
                     Duration = TimeSpan.FromMilliseconds(ParseDouble(parts[2])),
-                    RowsSent = ParseLong(parts[4]),
+                    // The export has no rows-sent column, so RowsSent stays 0.
+                    RowsSent = 0,
                     RowsExamined = ParseLong(parts[4]),
                     LogSource = "SqlServer",
                     Metadata = new Dictionary<string, string>
@@ -246,6 +247,15 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
         var blocks = normalized.Split("# Time:", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (var block in blocks)
             yield return $"# Time: {block.Trim()}";
+    }
+
+    private DateTime ParseTimestamp(string value, DateTimeStyles styles, string source)
+    {
+        if (DateTime.TryParse(value, CultureInfo.InvariantCulture, styles, out var timestamp))
+            return timestamp;
+
+        _logger.LogWarning("Unparseable timestamp in {Source} slow-log entry; using DateTime.MinValue", source);
+        return DateTime.MinValue;
     }
 
     private static double ParseDouble(string value) =>
