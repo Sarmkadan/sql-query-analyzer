@@ -85,7 +85,7 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
 
                 var entry = new SlowQueryEntry
                 {
-                    Timestamp = ParseTimestamp(timeMatch.Groups["time"].Value, DateTimeStyles.AdjustToUniversal, "MySQL"),
+                    Timestamp = ParseTimestamp(timeMatch.Groups["time"].Value, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, "MySQL"),
                     UserHost = MySqlUserHostRegex().Match(block).Groups["userhost"].Value.Trim(),
                     Duration = TimeSpan.FromSeconds(ParseDouble(statsMatch.Groups["queryTime"].Value)),
                     LockTime = TimeSpan.FromSeconds(ParseDouble(statsMatch.Groups["lockTime"].Value)),
@@ -249,13 +249,37 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
             yield return $"# Time: {block.Trim()}";
     }
 
+    /// <summary>
+    /// Parses a log timestamp into a UTC <see cref="DateTime"/> (<see cref="DateTimeKind.Utc"/>).
+    /// A trailing zone token is removed before parsing: <c>Z</c>, <c>UTC</c> and <c>GMT</c> mean offset zero,
+    /// and numeric offsets such as <c>+02</c>, <c>-0530</c> or <c>+02:00</c> are subtracted from the parsed value.
+    /// Input without a zone is taken as UTC. Returns <see cref="DateTime.MinValue"/> (UTC kind) when the value cannot be parsed.
+    /// </summary>
     private DateTime ParseTimestamp(string value, DateTimeStyles styles, string source)
     {
-        if (DateTime.TryParse(value, CultureInfo.InvariantCulture, styles, out var timestamp))
-            return timestamp;
+        var trimmed = value.Trim();
+        var zoneMatch = TimestampZoneRegex().Match(trimmed);
+        var body = zoneMatch.Success ? zoneMatch.Groups["body"].Value : trimmed;
+        var offsetMinutes = zoneMatch.Success ? ParseUtcOffsetMinutes(zoneMatch.Groups["zone"].Value) : 0;
+
+        if (DateTime.TryParse(body, CultureInfo.InvariantCulture, styles, out var timestamp))
+            return DateTime.SpecifyKind(timestamp.AddMinutes(-offsetMinutes), DateTimeKind.Utc);
 
         _logger.LogWarning("Unparseable timestamp in {Source} slow-log entry; using DateTime.MinValue", source);
-        return DateTime.MinValue;
+        return DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc);
+    }
+
+    private static int ParseUtcOffsetMinutes(string zone)
+    {
+        if (zone.Length == 0 || zone.Equals("Z", StringComparison.OrdinalIgnoreCase)
+            || zone.Equals("UTC", StringComparison.OrdinalIgnoreCase) || zone.Equals("GMT", StringComparison.OrdinalIgnoreCase))
+            return 0;
+
+        var sign = zone[0] == '-' ? -1 : 1;
+        var digits = zone[1..].Replace(":", string.Empty, StringComparison.Ordinal);
+        var hours = int.Parse(digits[..2], CultureInfo.InvariantCulture);
+        var minutes = digits.Length > 2 ? int.Parse(digits[2..], CultureInfo.InvariantCulture) : 0;
+        return sign * (hours * 60 + minutes);
     }
 
     private static double ParseDouble(string value) =>
@@ -267,13 +291,16 @@ public sealed partial class SlowQueryLogParser : ISlowQueryLogParser
     [GeneratedRegex(@"^# Time:\s*(?<time>.+)$", RegexOptions.Multiline)]
     private static partial Regex MySqlTimeRegex();
 
+    [GeneratedRegex(@"^(?<body>.*:\d{2}(?:\.\d+)?)\s*(?<zone>Z|UTC|GMT|[+-]\d{2}(?::?\d{2})?)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TimestampZoneRegex();
+
     [GeneratedRegex(@"^# User@Host:\s*(?<userhost>.+)$", RegexOptions.Multiline)]
     private static partial Regex MySqlUserHostRegex();
 
     [GeneratedRegex(@"^# Query_time:\s*(?<queryTime>[\d\.]+)\s+Lock_time:\s*(?<lockTime>[\d\.]+)\s+Rows_sent:\s*(?<rowsSent>\d+)\s+Rows_examined:\s*(?<rowsExamined>\d+)", RegexOptions.Multiline)]
     private static partial Regex MySqlStatsRegex();
 
-    [GeneratedRegex(@"^(?<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\w+)\s+\[\d+\]\s+(?<user>[^@\s]+)@(?<database>[^\s]+)\s+LOG:\s+duration:\s+(?<duration>[\d\.]+)\s+ms\s+statement:\s+(?<statement>.+)$", RegexOptions.Multiline)]
+    [GeneratedRegex(@"^(?<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+\s+(?:\w+|[+-]\d{2}(?::?\d{2})?))\s+\[\d+\]\s+(?<user>[^@\s]+)@(?<database>[^\s]+)\s+LOG:\s+duration:\s+(?<duration>[\d\.]+)\s+ms\s+statement:\s+(?<statement>.+)$", RegexOptions.Multiline)]
     private static partial Regex PostgreSqlLogRegex();
 
     [GeneratedRegex("'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"", RegexOptions.Compiled)]

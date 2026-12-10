@@ -4,6 +4,7 @@
 // CTO & Software Architect
 // =====================================================================
 
+using System.Globalization;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -30,6 +31,97 @@ public class SlowQueryLogParserTests
 	{
 		var logger = new Mock<ILogger<SlowQueryLogParser>>();
 		_sut = new SlowQueryLogParser(logger.Object);
+	}
+
+	/// <summary>
+	/// Runs the action with a non-UTC culture (de-DE) as the current culture and restores the original afterwards.
+	/// </summary>
+	private static async Task<T> RunInGermanCultureAsync<T>(Func<Task<T>> action)
+	{
+		var originalCulture = CultureInfo.CurrentCulture;
+		var originalUiCulture = CultureInfo.CurrentUICulture;
+		var germanCulture = new CultureInfo("de-DE");
+		CultureInfo.CurrentCulture = germanCulture;
+		CultureInfo.CurrentUICulture = germanCulture;
+		try
+		{
+			return await action();
+		}
+		finally
+		{
+			CultureInfo.CurrentCulture = originalCulture;
+			CultureInfo.CurrentUICulture = originalUiCulture;
+		}
+	}
+
+	/// <summary>
+	/// Tests that a MySQL '# Time:' value with a 'Z' suffix is parsed to the exact UTC instant, regardless of culture.
+	/// </summary>
+	[Fact]
+	public async Task ParseMySqlLogAsync_WithZSuffixAndNonUtcCulture_ReturnsExactUtcTimestamp()
+	{
+		const string log = """
+# Time: 2024-01-15T10:30:00.000000Z
+# User@Host: app[app] @ localhost [] Id: 123
+# Query_time: 1.000000 Lock_time: 0.000000 Rows_sent: 1 Rows_examined: 10
+SELECT 1;
+""";
+
+		var entries = await RunInGermanCultureAsync(() => _sut.ParseMySqlLogAsync(log));
+
+		entries.Should().ContainSingle();
+		entries[0].Timestamp.Should().Be(new DateTime(2024, 1, 15, 10, 30, 0, DateTimeKind.Utc));
+		entries[0].Timestamp.Kind.Should().Be(DateTimeKind.Utc);
+	}
+
+	/// <summary>
+	/// Tests that a MySQL '# Time:' value without a zone is taken as UTC, not as host-local time.
+	/// </summary>
+	[Fact]
+	public async Task ParseMySqlLogAsync_WithoutZoneAndNonUtcCulture_AssumesUtc()
+	{
+		const string log = """
+# Time: 2024-01-15T10:30:00.000000
+# User@Host: app[app] @ localhost [] Id: 123
+# Query_time: 1.000000 Lock_time: 0.000000 Rows_sent: 1 Rows_examined: 10
+SELECT 1;
+""";
+
+		var entries = await RunInGermanCultureAsync(() => _sut.ParseMySqlLogAsync(log));
+
+		entries.Should().ContainSingle();
+		entries[0].Timestamp.Should().Be(new DateTime(2024, 1, 15, 10, 30, 0, DateTimeKind.Utc));
+		entries[0].Timestamp.Kind.Should().Be(DateTimeKind.Utc);
+	}
+
+	/// <summary>
+	/// Tests that a PostgreSQL timestamp with the 'UTC' zone abbreviation is parsed to the exact UTC instant.
+	/// </summary>
+	[Fact]
+	public async Task ParsePostgreSqlLogAsync_WithUtcAbbreviationAndNonUtcCulture_ReturnsExactUtcTimestamp()
+	{
+		const string log = "2024-01-15 10:30:00.123 UTC [12345] app@mydb LOG: duration: 1234.567 ms statement: SELECT 1;";
+
+		var entries = await RunInGermanCultureAsync(() => _sut.ParsePostgreSqlLogAsync(log));
+
+		entries.Should().ContainSingle();
+		entries[0].Timestamp.Should().Be(new DateTime(2024, 1, 15, 10, 30, 0, 123, DateTimeKind.Utc));
+		entries[0].Timestamp.Kind.Should().Be(DateTimeKind.Utc);
+	}
+
+	/// <summary>
+	/// Tests that a PostgreSQL timestamp with a numeric '+02' offset is converted to the exact UTC instant.
+	/// </summary>
+	[Fact]
+	public async Task ParsePostgreSqlLogAsync_WithPlusTwoOffsetAndNonUtcCulture_ReturnsExactUtcTimestamp()
+	{
+		const string log = "2024-01-15 12:30:00.123 +02 [12345] app@mydb LOG: duration: 1234.567 ms statement: SELECT 1;";
+
+		var entries = await RunInGermanCultureAsync(() => _sut.ParsePostgreSqlLogAsync(log));
+
+		entries.Should().ContainSingle();
+		entries[0].Timestamp.Should().Be(new DateTime(2024, 1, 15, 10, 30, 0, 123, DateTimeKind.Utc));
+		entries[0].Timestamp.Kind.Should().Be(DateTimeKind.Utc);
 	}
 
 	/// <summary>
