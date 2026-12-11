@@ -335,6 +335,164 @@ public class AnalysisEventPublisherTests
     }
 
     /// <summary>
+    /// Tests that a subscriber failing three times in a row is auto-unsubscribed and receives no fourth event.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_SubscriberFailsThreeTimesInARow_IsRemovedAndReceivesNoFurtherEvents()
+    {
+        // Arrange
+        var failingMock = new Mock<IAnalysisEventSubscriber>();
+        failingMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                   .ThrowsAsync(new InvalidOperationException("Always fails"));
+        _publisher.Subscribe(failingMock.Object);
+
+        var @event = new AnalysisStartedEvent { QueryId = "unsubscribe-1" };
+
+        // Act
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+
+        // Assert - the third failure removes the subscriber, so the fourth publish must not reach it
+        failingMock.Verify(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()), Times.Exactly(3));
+    }
+
+    /// <summary>
+    /// Tests that a failure followed by a success and then another failure does not unsubscribe the subscriber,
+    /// because the failure counter resets after a successful delivery.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_FailureSuccessFailure_DoesNotUnsubscribe()
+    {
+        // Arrange
+        var outcomes = new Queue<bool>(new[] { false, true, false });
+        var subscriberMock = new Mock<IAnalysisEventSubscriber>();
+        subscriberMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                      .Returns<AnalysisEvent>(_ =>
+                      {
+                          var succeeded = outcomes.Count == 0 || outcomes.Dequeue();
+                          return succeeded
+                              ? Task.CompletedTask
+                              : Task.FromException(new InvalidOperationException("Scripted failure"));
+                      });
+        _publisher.Subscribe(subscriberMock.Object);
+
+        var @event = new AnalysisStartedEvent { QueryId = "reset-1" };
+
+        // Act - fail, succeed, fail, then one more publish that must still reach the subscriber
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+        await _publisher.PublishAsync(@event);
+
+        // Assert
+        subscriberMock.Verify(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()), Times.Exactly(4));
+    }
+
+    /// <summary>
+    /// Tests that an OperationCanceledException thrown by a subscriber propagates out of PublishAsync
+    /// and stops dispatch, so subscribers after it in the current publish are not notified.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_OperationCanceledFromSubscriber_PropagatesAndSkipsRemainingSubscribers()
+    {
+        // Arrange
+        var cancelingMock = new Mock<IAnalysisEventSubscriber>();
+        cancelingMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                     .ThrowsAsync(new OperationCanceledException());
+        var laterMock = new Mock<IAnalysisEventSubscriber>();
+        laterMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                 .Returns(Task.CompletedTask);
+
+        _publisher.Subscribe(cancelingMock.Object);
+        _publisher.Subscribe(laterMock.Object);
+
+        var @event = new AnalysisStartedEvent { QueryId = "cancel-1" };
+
+        // Act
+        var act = async () => await _publisher.PublishAsync(@event);
+
+        // Assert
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        laterMock.Verify(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Tests that subscribing and unsubscribing from inside OnEventAsync during a publish does not throw.
+    /// The current publish uses the snapshot taken at its start: a newly added subscriber is not notified,
+    /// and a removed subscriber is still notified. Later publishes reflect the changed list.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_SubscribeAndUnsubscribeDuringDispatch_DoesNotThrowAndUsesSnapshot()
+    {
+        // Arrange
+        var lateMock = new Mock<IAnalysisEventSubscriber>();
+        lateMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                .Returns(Task.CompletedTask);
+
+        var removedMock = new Mock<IAnalysisEventSubscriber>();
+        removedMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                   .Returns(Task.CompletedTask);
+
+        var mutatingMock = new Mock<IAnalysisEventSubscriber>();
+        mutatingMock.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+                    .Callback<AnalysisEvent>(_ =>
+                    {
+                        _publisher.Subscribe(lateMock.Object);
+                        _publisher.Unsubscribe(removedMock.Object);
+                    })
+                    .Returns(Task.CompletedTask);
+
+        _publisher.Subscribe(mutatingMock.Object);
+        _publisher.Subscribe(removedMock.Object);
+
+        var @event = new AnalysisStartedEvent { QueryId = "snapshot-1" };
+
+        // Act
+        var firstPublish = async () => await _publisher.PublishAsync(@event);
+        await firstPublish.Should().NotThrowAsync();
+        await _publisher.PublishAsync(@event);
+
+        // Assert
+        removedMock.Verify(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()), Times.Once);
+        lateMock.Verify(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Tests that events are delivered to subscribers in the order they were subscribed.
+    /// </summary>
+    [Fact]
+    public async Task PublishAsync_DeliversEventsInSubscriptionOrder()
+    {
+        // Arrange
+        var order = new List<string>();
+        var first = new Mock<IAnalysisEventSubscriber>();
+        var second = new Mock<IAnalysisEventSubscriber>();
+        var third = new Mock<IAnalysisEventSubscriber>();
+
+        first.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+             .Callback(() => order.Add("first"))
+             .Returns(Task.CompletedTask);
+        second.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+              .Callback(() => order.Add("second"))
+              .Returns(Task.CompletedTask);
+        third.Setup(s => s.OnEventAsync(It.IsAny<AnalysisEvent>()))
+             .Callback(() => order.Add("third"))
+             .Returns(Task.CompletedTask);
+
+        _publisher.Subscribe(first.Object);
+        _publisher.Subscribe(second.Object);
+        _publisher.Subscribe(third.Object);
+
+        // Act
+        await _publisher.PublishAsync(new AnalysisStartedEvent { QueryId = "order-1" });
+
+        // Assert
+        order.Should().Equal("first", "second", "third");
+    }
+
+    /// <summary>
     /// Tests that the LoggingEventSubscriber handles all types of analysis events without throwing exceptions.
     /// </summary>
     [Fact]
