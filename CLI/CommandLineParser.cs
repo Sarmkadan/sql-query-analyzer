@@ -15,9 +15,35 @@ namespace SqlQueryAnalyzer.CLI;
 public static class CommandLineParser
 {
     /// <summary>
+    /// Long options that take a value (names as written after the leading dashes).
+    /// </summary>
+    private static readonly HashSet<string> ValueOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "query", "query-file", "file", "f", "output", "o", "format", "connection", "config",
+        "threads", "severity", "version", "max-results", "cache-path", "slow-log", "slow-log-file", "slow-log-format",
+    };
+
+    /// <summary>
+    /// Long options that are switches (names as written after the leading dashes).
+    /// </summary>
+    private static readonly HashSet<string> BooleanOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "verbose", "v", "report", "batch", "execution-plan", "dry-run", "export-suggestions",
+        "cache", "help", "h", "version", "parse-slow-log",
+    };
+
+    /// <summary>
     /// Parses array of command-line arguments into structured object.
     /// Supports both --flag=value and --flag value formats.
     /// </summary>
+    /// <param name="args">The raw command-line arguments; may be empty.</param>
+    /// <returns>The parsed arguments. Range and semantic checks are left to validation.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="args"/> is null.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown for an unknown option, a value option without a value, a value that is not an integer
+    /// where one is required, or a switch given a value with '='. A value starting with "--" must be
+    /// passed in the --flag=value form.
+    /// </exception>
     public static CommandLineArguments Parse(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
@@ -34,25 +60,47 @@ public static class CommandLineParser
                 var parts = arg.Split('=', 2);
                 var flag = parts[0].TrimStart('-');
                 var value = parts[1];
-                SetArgument(arguments, flag, value);
+                if (ValueOptions.Contains(flag))
+                {
+                    SetArgument(arguments, flag, value);
+                }
+                else if (BooleanOptions.Contains(flag))
+                {
+                    throw new ArgumentException($"Option '{parts[0]}' does not take a value");
+                }
+                else
+                {
+                    throw new ArgumentException($"Unknown option '{parts[0]}'");
+                }
             }
-            // Handle flag value format
-            else if (arg.StartsWith("--") && i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+            // Handle long options
+            else if (arg.StartsWith("--", StringComparison.Ordinal))
             {
                 var flag = arg.TrimStart('-');
-                var value = args[++i];
-                SetArgument(arguments, flag, value);
-            }
-            // Handle boolean flags
-            else if (arg.StartsWith("--"))
-            {
-                var flag = arg.TrimStart('-');
-                SetBooleanArgument(arguments, flag, true);
+                bool hasValue = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal);
+
+                if (hasValue && ValueOptions.Contains(flag))
+                {
+                    SetArgument(arguments, flag, args[++i]);
+                }
+                else if (BooleanOptions.Contains(flag))
+                {
+                    SetBooleanArgument(arguments, flag, true);
+                }
+                else if (ValueOptions.Contains(flag))
+                {
+                    throw new ArgumentException(
+                        $"Option '{arg}' requires a value (use {arg}=<value> for values starting with '--')");
+                }
+                else
+                {
+                    throw new ArgumentException($"Unknown option '{arg}'");
+                }
             }
             // Handle single-dash short flags
-            else if (arg.StartsWith("-") && arg.Length == 2)
+            else if (arg.StartsWith('-') && arg.Length == 2)
             {
-                HandleShortFlag(arguments, arg[1], i, args);
+                HandleShortFlag(arguments, arg[1], args, ref i);
             }
         }
 
@@ -156,8 +204,7 @@ EXAMPLES:
                 args.ConfigFile = value;
                 break;
             case "threads":
-                if (int.TryParse(value, out var threads))
-                    args.ThreadCount = threads;
+                args.ThreadCount = ParseInteger(value, "--threads");
                 break;
             case "severity":
                 args.FilterBySeverity = value;
@@ -166,8 +213,7 @@ EXAMPLES:
                 args.SqlServerVersion = value;
                 break;
             case "max-results":
-                if (int.TryParse(value, out var max))
-                    args.MaxResults = max;
+                args.MaxResults = ParseInteger(value, "--max-results");
                 break;
             case "cache-path":
                 args.CachePath = value;
@@ -218,17 +264,25 @@ EXAMPLES:
         }
     }
 
-    private static void HandleShortFlag(CommandLineArguments args, char flag, int index, string[] allArgs)
+    private static int ParseInteger(string value, string option)
+    {
+        if (!int.TryParse(value, out var number))
+        {
+            throw new ArgumentException($"Option '{option}' must be an integer");
+        }
+
+        return number;
+    }
+
+    private static void HandleShortFlag(CommandLineArguments args, char flag, string[] allArgs, ref int index)
     {
         switch (char.ToLower(flag))
         {
             case 'f':
-                if (index + 1 < allArgs.Length)
-                    args.QueryFile = allArgs[index + 1];
+                SetArgument(args, "file", ReadShortFlagValue(allArgs, ref index, flag));
                 break;
             case 'o':
-                if (index + 1 < allArgs.Length)
-                    args.OutputPath = allArgs[index + 1];
+                SetArgument(args, "output", ReadShortFlagValue(allArgs, ref index, flag));
                 break;
             case 'v':
                 args.Verbose = true;
@@ -236,6 +290,18 @@ EXAMPLES:
             case 'h':
                 args.ShowHelp = true;
                 break;
+            default:
+                throw new ArgumentException($"Unknown option '-{flag}'");
         }
+    }
+
+    private static string ReadShortFlagValue(string[] allArgs, ref int index, char flag)
+    {
+        if (index + 1 >= allArgs.Length)
+        {
+            throw new ArgumentException($"Option '-{flag}' requires a value");
+        }
+
+        return allArgs[++index];
     }
 }
